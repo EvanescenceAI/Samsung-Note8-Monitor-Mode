@@ -1,0 +1,204 @@
+--- a/drivers/net/wireless/bcmdhd4361/dhd_linux.c
++++ b/drivers/net/wireless/bcmdhd4361/dhd_linux.c
+@@ -7253,6 +7253,135 @@
+ 	}
+ }
+ 
++/* Experimental receive-only cfg80211 bridge for the existing WL_MONITOR
++ * engine. The normal cfg80211 authorization, firmware capability, and legal
++ * channel checks are retained. No automatic activation or frame transmission.
++ */
++#ifdef WL_CFG80211
++static void dhd_rxmon_free(struct net_device *dev)
++{
++	kfree(dev->ieee80211_ptr);
++	dev->ieee80211_ptr = NULL;
++	free_netdev(dev);
++}
++
++static bool dhd_rxmon_idle(dhd_pub_t *pub)
++{
++	int i;
++	struct net_device *dev;
++	for (i = 0; i < DHD_MAX_IFS; i++) {
++		dev = dhd_idx2net(pub, i);
++		if (dev && netif_running(dev) && netif_carrier_ok(dev))
++			return false;
++	}
++	return true;
++}
++
++struct wireless_dev *dhd_rxmon_cfg_add(dhd_pub_t *pub, struct wiphy *wiphy,
++	const char *name)
++{
++	dhd_info_t *dhd;
++	struct net_device *dev;
++	struct wireless_dev *wdev;
++	int ret;
++	uint32 mode = 1;
++
++	ASSERT_RTNL();
++	if (!pub || !pub->info || !pub->monitor_enable)
++		return ERR_PTR(-EOPNOTSUPP);
++	if (!name || !*name || !pub->up)
++		return ERR_PTR(-EINVAL);
++	dhd = pub->info;
++	if (dhd->monitor_dev || !dhd_rxmon_idle(pub))
++		return ERR_PTR(-EBUSY);
++
++	dev = alloc_etherdev(DHD_MON_DEV_PRIV_SIZE);
++	if (!dev)
++		return ERR_PTR(-ENOMEM);
++	wdev = kzalloc(sizeof(*wdev), GFP_KERNEL);
++	if (!wdev) {
++		free_netdev(dev);
++		return ERR_PTR(-ENOMEM);
++	}
++	strlcpy(dev->name, name, IFNAMSIZ);
++	dev->type = ARPHRD_IEEE80211_RADIOTAP;
++	dev->flags |= IFF_NOARP;
++	dev->netdev_ops = &netdev_monitor_ops; /* vendor RX-only xmit drops skb */
++	dev->destructor = dhd_rxmon_free;
++	dev->ieee80211_ptr = wdev;
++	wdev->wiphy = wiphy;
++	wdev->iftype = NL80211_IFTYPE_MONITOR;
++	wdev->netdev = dev;
++	SET_NETDEV_DEV(dev, wiphy_dev(wiphy));
++
++	DHD_OS_WAKE_LOCK(pub);
++	DHD_PERIM_LOCK(pub);
++	dhd_net_if_lock_local(dhd);
++	if (dhd->monitor_dev || !dhd_rxmon_idle(pub)) {
++		ret = -EBUSY;
++		goto fail_unregistered;
++	}
++	ret = register_netdevice(dev);
++	if (ret)
++		goto fail_unregistered;
++	ret = dhd_wl_ioctl_cmd(pub, WLC_SET_MONITOR, &mode, sizeof(mode), TRUE, 0);
++	if (ret != BCME_OK) {
++		unregister_netdevice(dev);
++		ret = -EOPNOTSUPP;
++		goto fail_registered;
++	}
++	dhd->monitor_dev = dev;
++	dhd->monitor_type = mode;
++	dhd_net_if_unlock_local(dhd);
++	DHD_PERIM_UNLOCK(pub);
++	DHD_OS_WAKE_UNLOCK(pub);
++	return wdev;
++
++fail_unregistered:
++	dhd_net_if_unlock_local(dhd);
++	DHD_PERIM_UNLOCK(pub);
++	DHD_OS_WAKE_UNLOCK(pub);
++	dhd_rxmon_free(dev);
++	return ERR_PTR(ret);
++fail_registered:
++	dhd_net_if_unlock_local(dhd);
++	DHD_PERIM_UNLOCK(pub);
++	DHD_OS_WAKE_UNLOCK(pub);
++	return ERR_PTR(ret);
++}
++
++int dhd_rxmon_cfg_del(dhd_pub_t *pub, struct wireless_dev *wdev)
++{
++	dhd_info_t *dhd;
++	uint32 mode = 0;
++	int ret;
++	ASSERT_RTNL();
++	if (!pub || !pub->info || !wdev)
++		return -EINVAL;
++	dhd = pub->info;
++	DHD_OS_WAKE_LOCK(pub);
++	DHD_PERIM_LOCK(pub);
++	dhd_net_if_lock_local(dhd);
++	if (!dhd->monitor_dev || dhd->monitor_dev->ieee80211_ptr != wdev) {
++		ret = -ENODEV;
++		goto out;
++	}
++	ret = dhd_wl_ioctl_cmd(pub, WLC_SET_MONITOR, &mode, sizeof(mode), TRUE, 0);
++	if (ret == BCME_OK) {
++		dhd->monitor_type = 0;
++		dhd_del_monitor_if(dhd);
++		ret = 0;
++	} else {
++		ret = -EIO;
++	}
++ out:
++	dhd_net_if_unlock_local(dhd);
++	DHD_PERIM_UNLOCK(pub);
++	DHD_OS_WAKE_UNLOCK(pub);
++	return ret;
++}
++#endif /* WL_CFG80211 */
++
+ static void
+ dhd_set_monitor(dhd_pub_t *pub, int ifidx, int val)
+ {
+--- a/drivers/net/wireless/bcmdhd4361/wl_cfg80211.c
++++ b/drivers/net/wireless/bcmdhd4361/wl_cfg80211.c
+@@ -876,6 +876,11 @@
+ int dhd_del_monitor(struct net_device *ndev);
+ int dhd_monitor_init(void *dhd_pub);
+ int dhd_monitor_uninit(void);
++#ifdef WL_MONITOR
++extern struct wireless_dev *dhd_rxmon_cfg_add(dhd_pub_t *pub, struct wiphy *wiphy,
++	const char *name);
++extern int dhd_rxmon_cfg_del(dhd_pub_t *pub, struct wireless_dev *wdev);
++#endif
+ int dhd_start_xmit(struct sk_buff *skb, struct net_device *net);
+ 
+ #ifdef ESCAN_CHANNEL_CACHE
+@@ -2456,6 +2461,17 @@
+ 		WL_ERR(("device is not ready\n"));
+ 		return ERR_PTR(-ENODEV);
+ 	}
++#ifdef WL_MONITOR
++	if (type == NL80211_IFTYPE_MONITOR) {
++		if (!name || (flags && *flags))
++			return ERR_PTR(-EOPNOTSUPP);
++		wdev = dhd_rxmon_cfg_add((dhd_pub_t *)cfg->pub, wiphy, name);
++		if (IS_ERR(wdev))
++			return ERR_CAST(wdev);
++		return wdev_to_cfgdev(wdev);
++	}
++#endif
++
+ #if defined(SUPPORT_RANDOM_MAC_SCAN) && defined(DHD_RANDOM_MAC_SCAN)
+ 	wl_cfg80211_random_mac_disable(primary_ndev);
+ #endif /* SUPPORT_RANDOM_MAC_SCAN && DHD_RANDOM_MAC_SCAN */
+@@ -2655,6 +2671,11 @@
+ 		WL_ERR(("wdev null"));
+ 		return -ENODEV;
+ 	}
++
++#ifdef WL_MONITOR
++	if (wdev->iftype == NL80211_IFTYPE_MONITOR)
++		return dhd_rxmon_cfg_del((dhd_pub_t *)cfg->pub, wdev);
++#endif
+ 
+ 	WL_DBG(("Enter  wdev:%p iftype: %d\n", wdev, wdev->iftype));
+ 	if (cfg80211_to_wl_iftype(wdev->iftype, &wl_iftype, &wl_mode) < 0) {
+@@ -12475,9 +12496,9 @@
+ 	wdev->wiphy->interface_modes =
+ 		BIT(NL80211_IFTYPE_STATION)
+ 		| BIT(NL80211_IFTYPE_ADHOC)
+-#if !defined(WL_ENABLE_P2P_IF) && !defined(WL_CFG80211_P2P_DEV_IF)
++#if defined(WL_MONITOR) || (!defined(WL_ENABLE_P2P_IF) && !defined(WL_CFG80211_P2P_DEV_IF))
+ 		| BIT(NL80211_IFTYPE_MONITOR)
+-#endif /* !WL_ENABLE_P2P_IF && !WL_CFG80211_P2P_DEV_IF */
++#endif
+ #if defined(WL_IFACE_COMB_NUM_CHANNELS) || defined(WL_CFG80211_P2P_DEV_IF)
+ 		| BIT(NL80211_IFTYPE_P2P_CLIENT)
+ 		| BIT(NL80211_IFTYPE_P2P_GO)
+@@ -12486,6 +12507,9 @@
+ 		| BIT(NL80211_IFTYPE_P2P_DEVICE)
+ #endif /* WL_CFG80211_P2P_DEV_IF */
+ 		| BIT(NL80211_IFTYPE_AP);
++#ifdef WL_MONITOR
++	wdev->wiphy->software_iftypes |= BIT(NL80211_IFTYPE_MONITOR);
++#endif
+ 
+ #if (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 0, 0)) && \
+ 	(defined(WL_IFACE_COMB_NUM_CHANNELS) || defined(WL_CFG80211_P2P_DEV_IF))
