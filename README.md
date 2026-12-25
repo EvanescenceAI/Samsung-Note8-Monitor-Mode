@@ -3,6 +3,10 @@
 > **Experimental / Under Development — source preview only.**
 > This is a research prototype, not an installable or flashable release. Do not flash the files from this repository. Neither monitor-mode operation nor frame transmission has been verified on hardware.
 
+## Download the expanded experimental source
+
+The [v0.1.0-alpha source prerelease](https://github.com/EvanescenceAI/Samsung-Note8-Monitor-Mode/releases/tag/v0.1.0-alpha) includes a 115 MiB kernel-source snapshot, patches, and documentation. Vendor binary dependencies are omitted. This is a source archive, not a flashable package.
+
 ## Target
 
 - Samsung Galaxy Note 8 Exynos (SM-N950F / greatlte), Android 9 (Pie)
